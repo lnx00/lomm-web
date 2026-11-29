@@ -59,10 +59,12 @@ button:disabled { cursor: default; }
 }
 
 /* Header */
-.top { flex: none; border-bottom: 1px solid var(--outline-low); padding-top: 8px; }
+.top { position: relative; flex: none; border-bottom: 1px solid var(--outline-low); padding-top: 8px; }
+.top-progress { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; overflow: hidden; pointer-events: none; }
+.top-progress::before { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 30%; background: var(--primary); animation: progress 1.4s ease-in-out infinite; }
+@keyframes progress { from { transform: translateX(-100%); } to { transform: translateX(334%); } }
 .top-row { display: flex; align-items: center; height: 90px; padding: 0 30px 0 26px; gap: 20px; }
 .logo { width: 30px; height: 30px; flex: none; margin-right: 11px; color: var(--on-surface); }
-.logo.spin { animation: spin 1.2s linear infinite; }
 .spacer { flex: 1; }
 .status-row { display: flex; align-items: center; height: 59px; padding-left: 90px; gap: 6px; }
 .status-row:empty { display: none; }
@@ -217,5 +219,5 @@ h2 { margin: 0 0 12px; padding-left: 10px; font-size: 20px; font-weight: 500; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .spin, .logo.spin { animation-duration: 4s; }
+  .spin, .top-progress::before { animation-duration: 4s; }
 }

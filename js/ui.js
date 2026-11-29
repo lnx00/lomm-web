@@ -563,7 +563,8 @@
     const locked = state.busy;
     const loading = state.devices.some((d) => d.status === 'loading' || d.status === 'probing') || state.busy;
 
-    const logo = h('span', { class: 'logo' + (loading ? ' spin' : ''), title: 'OMM Web' }, icon('logo'));
+    const logo = h('span', { class: 'logo', title: 'OMM Web' }, icon('logo'));
+    $('progress').hidden = !loading;
 
     // One item per mouse, no matter how many connections it has
     const deviceItems = groups().map((g) => {
