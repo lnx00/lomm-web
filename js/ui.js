@@ -187,6 +187,7 @@
   // Runs a device operation with the interface locked, like the original does while writing
   async function run(fn) {
     if (state.busy) return;
+    const entry = state.selected;
     state.busy = true;
     render(true);
     try {
@@ -194,7 +195,12 @@
     } catch (e) {
       await showError(e);
     } finally {
+      // Other connections of this mouse now hold outdated profiles
+      for (const d of state.devices) {
+        if (d !== entry && sameMouse(entry, d)) d.stale = true;
+      }
       state.busy = false;
+      reconcile();
       render(true);
     }
   }
@@ -204,30 +210,71 @@
   async function addTransport(transport, hid) {
     if (hid && state.devices.some((d) => d.hid === hid)) return;
     // Profile access needs long reports, skip interfaces that only carry short ones
-    if (!transport.hasLong) return;
+    if (!transport.hasLong) {
+      console.debug('Skipping interface without long reports', transport.name);
+      return;
+    }
     const entry = { transport, hid, channel: null, mouse: null, status: 'probing', label: transport.name, error: '' };
     state.devices.push(entry);
     if (!state.selected) state.selected = entry;
     render();
+    await openEntry(entry);
+  }
+
+  // Retried from the tick, a device that was just plugged in can refuse to open for a moment
+  async function openEntry(entry) {
+    if (entry.opening) return;
+    entry.opening = true;
     try {
-      await transport.open();
+      await entry.transport.open();
     } catch (e) {
+      if (entry.status !== 'error') console.warn('Could not open device', e);
       entry.status = 'error';
       entry.error = e.message || 'Could not open the device';
       render();
       return;
+    } finally {
+      entry.opening = false;
     }
-    entry.channel = new hidpp.Channel(transport);
+    entry.channel = new hidpp.Channel(entry.transport);
     await probe(entry);
   }
 
+  // Devices waiting for their long report collection, see onConnect
+  const waiting = new Set();
+
+  // A connect for a device still in the list means its disconnect was missed, start over with it
+  async function onConnect(hid) {
+    console.debug('HID connect', hid.productName, (hid.collections || []).map((c) => c.usagePage.toString(16)));
+    await removeHid(hid);
+    // Windows splits the HID++ interface into a short and a long report collection. The connect
+    // event can come before the long one is merged into the device, so check again for a bit.
+    waiting.add(hid);
+    try {
+      for (const delay of [0, 250, 500, 1000, 2000]) {
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (!waiting.has(hid)) return;
+        const transport = new hidpp.WebHidTransport(hid);
+        if (transport.hasLong || delay === 2000) {
+          await addTransport(transport, hid);
+          return;
+        }
+      }
+    } finally {
+      waiting.delete(hid);
+    }
+  }
+
   async function removeHid(hid) {
+    waiting.delete(hid);
     const entry = state.devices.find((d) => d.hid === hid);
     if (!entry) return;
+    console.debug('Removing', entry.label, entry.status);
     state.devices.splice(state.devices.indexOf(entry), 1);
     if (state.selected === entry) {
-      state.selected = state.devices[0] || null;
-      selectDefaultProfile();
+      // Unplugging the cable falls back to the receiver of the same mouse
+      const next = bestOf(state.devices.filter((d) => sameMouse(entry, d))) || state.devices[0] || null;
+      switchTo(next, entry);
     }
     try {
       await entry.transport.close();
@@ -258,6 +305,7 @@
       }
       if (!dev) {
         entry.status = 'offline';
+        if (entry.pairedPid === undefined) entry.pairedPid = await readPairedPid(entry.channel);
         return;
       }
       entry.status = 'loading';
@@ -266,11 +314,14 @@
       mouse.onchange = () => onMouseChanged(entry);
       try {
         await mouse.init();
+        if (entry.mouse && entry.mouse !== mouse) entry.mouse.dev.dispose();
         entry.mouse = mouse;
+        entry.stale = false;
         entry.label = mouse.name;
         entry.status = 'ready';
         entry.error = '';
         if (state.selected === entry) selectDefaultProfile();
+        applyCarry(entry);
       } catch (e) {
         dev.dispose();
         console.warn('Device init failed', e);
@@ -279,8 +330,124 @@
       }
     } finally {
       entry.probing = false;
-      if (entry.status !== before) render();
+      if (entry.status !== before) {
+        console.debug('Probe', entry.label, before, '->', entry.status, entry.error);
+        changed();
+      }
     }
+  }
+
+  // Wireless product id of the mouse paired to a receiver, readable while the mouse is away
+  async function readPairedPid(channel) {
+    for (const slot of [1, 2]) {
+      try {
+        const r = await channel.readLongRegister(0xff, 0xb5, [0x20 + slot - 1], 800);
+        const pid = (r[3] << 8) | r[4];
+        if (pid && pid !== 0xffff) return pid;
+      } catch (e) {
+        // not a receiver, or nothing paired in this slot
+      }
+    }
+    return 0;
+  }
+
+  // ---- Connections of the same mouse ----
+  // Over USB the mouse is its own HID device next to its receiver. Both entries are shown
+  // as one device and the app follows whichever connection currently works.
+
+  function identity(entry) {
+    const m = entry.mouse;
+    if (m && m.modelId) return { model: m.modelId, unit: m.unitId, wpid: m.pids.wireless };
+    if (entry.pairedPid) return { wpid: entry.pairedPid };
+    return null;
+  }
+
+  function sameMouse(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const x = identity(a);
+    const y = identity(b);
+    if (!x || !y) return false;
+    if (x.model && y.model) return x.model === y.model && x.unit === y.unit;
+    return !!x.wpid && x.wpid === y.wpid;
+  }
+
+  // Wired beats wireless since the receiver link drops while the cable is in
+  function rank(entry) {
+    if (entry.status === 'ready') return entry.mouse.wired ? 4 : 3;
+    return entry.status === 'loading' || entry.status === 'probing' ? 2 : 1;
+  }
+
+  function bestOf(entries) {
+    let best = null;
+    for (const e of entries) if (!best || rank(e) > rank(best)) best = e;
+    return best;
+  }
+
+  function groups() {
+    const out = [];
+    for (const d of state.devices) {
+      const g = out.find((x) => sameMouse(x[0], d));
+      if (g) g.push(d);
+      else out.push([d]);
+    }
+    return out;
+  }
+
+  // Edits made on one connection belong to the mouse, so they move along with it
+  function carryEdits(from, to) {
+    for (const a of from.profiles) {
+      const b = to.profiles.find((p) => p.sector === a.sector);
+      if (!b || !b.saved.equals(a.saved)) continue;
+      b.data = a.data.clone();
+      b.populate();
+    }
+  }
+
+  function applyCarry(entry) {
+    const c = entry.carry;
+    if (!c || entry.status !== 'ready') return;
+    entry.carry = null;
+    if (c.mouse !== entry.mouse) carryEdits(c.mouse, entry.mouse);
+    if (state.selected === entry) {
+      const keep = entry.mouse.profiles.find((p) => p.sector === c.sector);
+      if (keep) state.profile = keep;
+    }
+  }
+
+  function switchTo(target, from) {
+    if (target === from) return;
+    const same = sameMouse(from, target);
+    const sector = same && state.profile ? state.profile.sector : -1;
+    console.debug('Selecting', target && target.label, target && target.status, same ? '(same mouse)' : '');
+    state.selected = target;
+    if (same && from.mouse) target.carry = { mouse: from.mouse, sector };
+    selectDefaultProfile();
+    if (!target) return;
+    // Profiles written over the other connection are reloaded before use
+    if (target.status === 'ready' && target.stale) {
+      target.status = 'loading';
+      probe(target);
+    } else {
+      applyCarry(target);
+    }
+  }
+
+  // Moves the selection to the best connection of the selected mouse
+  function reconcile() {
+    const cur = state.selected;
+    if (state.busy || !cur) return;
+    let best = bestOf(state.devices.filter((d) => sameMouse(cur, d)));
+    // A receiver that never reached its mouse gives way to a working device
+    if (best === cur && cur.status === 'offline' && !identity(cur)) {
+      best = state.devices.find((d) => rank(d) >= 3) || cur;
+    }
+    if (best !== cur && rank(best) > rank(cur)) switchTo(best, cur);
+  }
+
+  function changed() {
+    reconcile();
+    render();
   }
 
   function selectDefaultProfile() {
@@ -300,23 +467,37 @@
   async function tick() {
     if (state.busy || document.hidden) return;
     for (const e of state.devices) {
-      if (e.probing || !e.channel) continue;
+      if (e.probing) continue;
+      if (!e.channel) {
+        if (e.status === 'error') await openEntry(e);
+        continue;
+      }
       if (e.status === 'ready') {
         try {
           if (await e.mouse.poll()) onMouseChanged(e);
         } catch (err) {
+          console.debug('Lost', e.label, err.message);
           e.status = 'offline';
-          render();
+          changed();
         }
       } else if (e.status === 'offline') {
         if (e.mouse) {
           try {
             await e.mouse.dev.ping(800);
+          } catch (err) {
+            continue; // still away
+          }
+          if (e.stale) {
+            await probe(e);
+            continue;
+          }
+          try {
             await e.mouse.refreshState();
             e.status = 'ready';
-            render();
+            applyCarry(e);
+            changed();
           } catch (err) {
-            // still away
+            // went away again
           }
         } else {
           await probe(e);
@@ -325,15 +506,25 @@
     }
   }
 
-  async function connect() {
+  // Limits the browser picker to the USB interface of a known mouse
+  function wiredFilters(entry) {
+    const pid = entry && entry.mouse ? entry.mouse.pids.usb : 0;
+    return pid ? HID_FILTERS.map((f) => ({ ...f, productId: pid })) : HID_FILTERS;
+  }
+
+  async function connect(filters) {
     try {
-      const picked = await navigator.hid.requestDevice({ filters: HID_FILTERS });
+      const picked = await navigator.hid.requestDevice({ filters: filters || HID_FILTERS });
+      let added = null;
       for (const hid of picked) {
         const before = state.devices.length;
         await addTransport(new hidpp.WebHidTransport(hid), hid);
-        if (state.devices.length > before) state.selected = state.devices[state.devices.length - 1];
+        if (state.devices.length > before) added = state.devices[state.devices.length - 1];
       }
-      selectDefaultProfile();
+      if (added) {
+        if (sameMouse(added, state.selected)) reconcile();
+        else switchTo(added, state.selected);
+      }
       render(true);
     } catch (e) {
       showError(e);
@@ -374,7 +565,15 @@
 
     const logo = h('span', { class: 'logo' + (loading ? ' spin' : ''), title: 'OMM Web' }, icon('logo'));
 
-    const deviceItems = state.devices.map((d) => ({ value: d, label: d.label }));
+    // One item per mouse, no matter how many connections it has
+    const deviceItems = groups().map((g) => {
+      const pick = g.includes(entry) ? entry : bestOf(g);
+      const named = g.find((d) => d.mouse) || pick;
+      const ready = pick.status === 'ready';
+      const conn = ready ? h('span', { class: 'conn', title: pick.mouse.wired ? 'USB' : 'Wireless receiver' },
+        icon(pick.mouse.wired ? 'usb' : 'wireless')) : null;
+      return { value: pick, label: named.label, dim: !ready, extra: conn };
+    });
     if (deviceItems.length) deviceItems.push({ separator: true });
     deviceItems.push({ value: 'add', label: 'Add device...', color: 'var(--primary)', disabled: !navigator.hid });
     const deviceCombo = combo({
@@ -384,8 +583,7 @@
           connect();
           return;
         }
-        state.selected = item.value;
-        selectDefaultProfile();
+        switchTo(item.value, entry);
         render(true);
       },
     });
@@ -461,7 +659,7 @@
   function renderContent() {
     const content = $('content');
     const entry = state.selected;
-    const connectBtn = () => h('button', { class: 'btn btn-primary', type: 'button', onclick: connect }, 'Connect Device');
+    const connectBtn = () => h('button', { class: 'btn btn-primary', type: 'button', onclick: () => connect() }, 'Connect Device');
 
     if (!navigator.hid && !state.devices.length) {
       content.replaceChildren(notice('idle', 'CONNECT YOUR LOGITECH G GEAR', {
@@ -485,14 +683,18 @@
     }
     if (entry.status === 'error') {
       content.replaceChildren(notice('', 'DEVICE UNAVAILABLE', {
-        icon: 'question', body: h('p', null, entry.error + '. Another program may be using it, close G HUB and reload the page.'),
+        icon: 'question', body: h('p', null, entry.error + '. Another program may be using it, close G HUB. The app keeps trying to open it.'),
       }));
       return;
     }
     if (entry.status === 'offline' || !state.profile) {
-      content.replaceChildren(notice('idle', 'CONNECT YOUR LOGITECH G GEAR', {
-        body: h('p', null, 'Waiting for the mouse. Turn it on or move it to wake it up.' + (entry.error ? ' (' + entry.error + ')' : '')),
-      }));
+      const body = [h('p', null, 'Waiting for the mouse. Turn it on or move it to wake it up.' + (entry.error ? ' (' + entry.error + ')' : ''))];
+      // Over a cable the mouse is a separate USB device, which needs its own browser permission once
+      if (navigator.hid && entry.hid && !(entry.mouse && entry.mouse.wired)) {
+        body.push(h('p', null, 'Plugged in with a cable? Add the mouse once as a wired device, after that the app switches between both connections on its own.'),
+          h('button', { class: 'btn btn-primary', type: 'button', onclick: () => connect(wiredFilters(entry)) }, 'Add Wired Mouse'));
+      }
+      content.replaceChildren(notice('idle', 'CONNECT YOUR LOGITECH G GEAR', { body }));
       return;
     }
 
@@ -871,17 +1073,20 @@
     if (m) {
       body.push(m.name + ': profile format ' + m.info.format + ', ' + m.info.profileCount + ' profile(s), ' + m.info.buttonCount + ' buttons, sector size ' + m.info.sectorSize + '.');
     }
+    // Forgets every connection of the selected mouse, they show up as one device
+    const members = state.devices.filter((d) => sameMouse(entry, d) && d.hid && d.hid.forget);
     const buttons = [];
-    if (entry && entry.hid && entry.hid.forget) buttons.push({ label: 'Forget Device', value: 'forget' });
+    if (members.length) buttons.push({ label: 'Forget Device', value: 'forget' });
     buttons.push({ label: 'Back', value: null, primary: true });
     const choice = await dialog({ title: 'OMM Web', body, buttons });
     if (choice === 'forget') {
-      const hid = entry.hid;
-      await removeHid(hid);
-      try {
-        await hid.forget();
-      } catch (e) {
-        // not supported everywhere
+      for (const d of members) {
+        await removeHid(d.hid);
+        try {
+          await d.hid.forget();
+        } catch (e) {
+          // not supported everywhere
+        }
       }
     }
   }
@@ -893,7 +1098,7 @@
     const demo = new URLSearchParams(location.search).get('demo');
     if (demo !== null) await addTransport(new OMM.mock.MockTransport(Number(demo) || 10), null);
     if (navigator.hid) {
-      navigator.hid.addEventListener('connect', (e) => addTransport(new hidpp.WebHidTransport(e.device), e.device));
+      navigator.hid.addEventListener('connect', (e) => onConnect(e.device));
       navigator.hid.addEventListener('disconnect', (e) => removeHid(e.device));
       for (const hid of await navigator.hid.getDevices()) {
         await addTransport(new hidpp.WebHidTransport(hid), hid);

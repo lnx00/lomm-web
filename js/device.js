@@ -276,6 +276,9 @@
       this.dev = dev;
       this.wired = !!(options && options.wired);
       this.name = '';
+      this.unitId = '';
+      this.modelId = '';
+      this.pids = { wireless: 0, usb: 0 };
       this.info = null;
       this.profiles = [];
       this.activeProfile = null;
@@ -352,10 +355,27 @@
       await this.refreshState();
     }
 
+    // Unit and model id stay the same over USB and wireless, so they tell connections of one mouse apart
+    async _readIdentity() {
+      const info = await this.dev.call(F.DEVICE_INFO, 0, []);
+      const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      this.unitId = hex(info.slice(1, 5));
+      this.modelId = hex(info.slice(7, 13));
+      // The model id holds one product id per supported transport: Bluetooth, BLE, wireless, USB
+      this.pids = { wireless: 0, usb: 0 };
+      let at = 7;
+      for (const [bit, key] of [[1, null], [2, null], [4, 'wireless'], [8, 'usb']]) {
+        if (!(info[6] & bit)) continue;
+        if (key) this.pids[key] = (info[at] << 8) | info[at + 1];
+        at += 2;
+      }
+      return info;
+    }
+
     async _readName() {
       const dev = this.dev;
-      const info = await dev.call(F.DEVICE_INFO, 0, []);
-      const model = Array.from(info.slice(7, 13), (b) => b.toString(16).padStart(2, '0')).join('');
+      const info = await this._readIdentity();
+      const model = this.modelId;
       const extended = info[13];
       if (NAME_OVERRIDES[model] && (model !== '40a9c09b0000' || extended <= 2)) return NAME_OVERRIDES[model];
       const length = (await dev.call(F.DEVICE_NAME, 0, []))[0];

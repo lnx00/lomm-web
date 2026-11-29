@@ -97,7 +97,8 @@
           }
           return [4, 2, p[2]];
         case 0x0003:
-          return [1, 0, 0, 0, 0, 0, 0, 0x40, 0xa9, 0xc0, 0x9b, 0, 0, 0, 0];
+          // Unit id, then wireless and USB transports with their product ids
+          return [1, 0x12, 0x34, 0x56, 0x78, 0, 0x0c, 0x40, 0xa9, 0xc0, 0x9b, 0, 0, 0, 0];
         case 0x0005:
           if (fn === 0) return [NAME.length];
           return Array.from(NAME.slice(p[0], p[0] + 16), (c) => c.charCodeAt(0));

@@ -78,20 +78,29 @@
     }
 
     request(deviceIndex, featureIndex, fn, params, timeout) {
-      const run = () => this._request(deviceIndex, featureIndex, fn, params || [], timeout || 3000);
+      return this._enqueue(deviceIndex, featureIndex, ((fn & 0x0f) << 4) | SOFTWARE_ID, params, timeout);
+    }
+
+    // HID++ 1.0 long register read, only receivers still use these
+    readLongRegister(deviceIndex, address, params, timeout) {
+      return this._enqueue(deviceIndex, 0x83, address, params, timeout);
+    }
+
+    _enqueue(deviceIndex, featureIndex, fnsw, params, timeout) {
+      const run = () => this._request(deviceIndex, featureIndex, fnsw, params || [], timeout || 3000);
       const result = this.queue.then(run, run);
       this.queue = result.catch(() => {});
       return result;
     }
 
-    async _request(deviceIndex, featureIndex, fn, params, timeout) {
+    async _request(deviceIndex, featureIndex, fnsw, params, timeout) {
       const t = this.transport;
       const long = params.length > 3 || !t.hasShort;
       if (long && !t.hasLong) throw new HidppError('Device does not accept long reports', 0, 'io');
       const buf = new Uint8Array(long ? 19 : 6);
       buf[0] = deviceIndex;
       buf[1] = featureIndex;
-      buf[2] = ((fn & 0x0f) << 4) | SOFTWARE_ID;
+      buf[2] = fnsw;
       buf.set(params, 3);
 
       let timer;
@@ -101,7 +110,10 @@
       });
       reply.catch(() => {});
       try {
-        await t.send(long ? REPORT_LONG : REPORT_SHORT, buf);
+        // The timeout also covers the write, which can stall on a device that was just plugged in
+        const sent = t.send(long ? REPORT_LONG : REPORT_SHORT, buf);
+        sent.catch(() => {});
+        await Promise.race([sent, reply]);
         return await reply;
       } catch (e) {
         if (e instanceof HidppError) throw e;
