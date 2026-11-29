@@ -1,7 +1,7 @@
 # OMM Web
 
 > [!NOTE]
-> This project is vibecoded and I do not take no responsibility for anything it does.
+> This project is vibecoded and I do not take responsibility for anything it does.
 
 Configure the onboard memory of Logitech G mice from the browser, using WebHID.
 An unofficial web take on Logitech's Onboard Memory Manager, written for the
