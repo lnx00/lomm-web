@@ -29,10 +29,12 @@
     logo: ['Mouse'],
     chevron: ['ChevronDown', { class: 'chev', 'stroke-width': 3 }],
     gear: ['Settings'],
-    battery: ['BatteryFull'],
-    charging: ['BatteryCharging'],
+    batteryLow: ['BatteryLow', { class: 'battery-icon low' }],
+    batteryMedium: ['BatteryMedium', { class: 'battery-icon' }],
+    batteryFull: ['BatteryFull', { class: 'battery-icon' }],
+    charging: ['Zap', { class: 'dim' }],
     wireless: ['Wifi'],
-    usb: ['Usb'],
+    usb: ['Cable'],
     restore: ['RotateCcw'],
     info: ['Info'],
     warning: ['TriangleAlert'],
@@ -74,6 +76,15 @@
     el.removeAttribute('width');
     el.removeAttribute('height');
     return el;
+  }
+
+  // Status icons follow the original app: an upright battery that turns red when low,
+  // a bolt instead of the battery while charging
+  const BATTERY_LOW = 30;
+  function batteryIcon(b) {
+    if (b.charging) return icon('charging');
+    if (b.percent <= BATTERY_LOW) return icon('batteryLow');
+    return icon(b.percent <= 65 ? 'batteryMedium' : 'batteryFull');
   }
 
   const $ = (id) => document.getElementById(id);
@@ -424,7 +435,7 @@
       const b = m.battery;
       status.push(h('span', { class: 'battery' },
         b ? h('span', { title: 'Battery is at ' + b.percent + '%, ' + (b.charging ? 'charging' : 'discharging') + '.' }, b.percent + '%') : null,
-        b ? icon(b.charging ? 'charging' : 'battery') : null,
+        b ? batteryIcon(b) : null,
         h('span', { class: 'dim', title: m.wired ? 'USB' : 'Wireless receiver' }, icon(m.wired ? 'usb' : 'wireless'))));
       if (m.info.profileCountOob > 0) {
         status.push(h('button', { class: 'btn btn-tertiary', type: 'button', disabled: locked, onclick: restore }, icon('restore'), 'Restore Defaults'));

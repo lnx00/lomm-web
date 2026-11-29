@@ -66,9 +66,13 @@ button:disabled { cursor: default; }
 .spacer { flex: 1; }
 .status-row { display: flex; align-items: center; height: 59px; padding-left: 90px; gap: 6px; }
 .status-row:empty { display: none; }
-.battery { display: flex; align-items: center; gap: 8px; font-size: 16px; margin-right: 12px; }
-.battery svg { width: 18px; height: 18px; }
+.battery { display: flex; align-items: center; gap: 12px; font-size: 16px; margin-right: 12px; }
+.battery > span { display: flex; align-items: center; }
+.battery svg { display: block; width: 18px; height: 18px; }
 .battery .dim { color: var(--light-grey); }
+/* Lucide batteries are horizontal, the original app shows them upright */
+.battery .battery-icon { transform: rotate(-90deg); }
+.battery .battery-icon.low { color: var(--red); }
 
 /* Buttons */
 .btn { display: inline-flex; align-items: center; gap: 10px; height: 48px; padding: 0 20px; border: 0; border-radius: 8px; background: none; font-size: 14px; letter-spacing: 0.3px; text-transform: uppercase; white-space: nowrap; }
